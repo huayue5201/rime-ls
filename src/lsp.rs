@@ -249,7 +249,11 @@ impl Backend {
                 config.max_candidates,
             )
         };
-        let order_to_sort_text = utils::build_order_to_sort_text(max_candidates);
+        // Pad sort_text to the actual candidate count: with 30 candidates and
+        // max_candidates = 9 the old padding produced z1, z10, z11 … z2, which
+        // sorts lexicographically as 1, 10, 11, …, 2 and scrambles the menu.
+        let order_to_sort_text =
+            utils::build_order_to_sort_text(max_candidates.max(candidates.len()));
         let candidate_to_completion_item = |(i, c): (usize, Candidate)| -> CompletionItem {
             let text = match is_selecting {
                 true => submitted.clone() + &c.text,
