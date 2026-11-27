@@ -3,7 +3,7 @@ use regex::Regex;
 
 use crate::consts::KEY_F4;
 use crate::rime::Rime;
-use crate::utils::{self, DiffResult};
+use crate::utils;
 
 /// struct that stores matched raw text and its matches
 #[self_referencing]
@@ -86,39 +86,6 @@ impl Input {
     fn process_select(&self, rime: &Rime, session_id: usize) {
         rime.process_str(session_id, self.select());
     }
-
-    /// diff current pinyin with new input, and do rime thing
-    pub fn diff_pinyin(&self, rime: &Rime, session_id: usize, new_input: &Self, refresh: bool) {
-        match utils::diff(self.pinyin(), new_input.pinyin()) {
-            DiffResult::Add(suffix) => rime.process_str(session_id, suffix),
-            DiffResult::Delete(suffix) => {
-                if refresh {
-                    rime.clear_composition(session_id);
-                    new_input.process_pinyin(rime, session_id);
-                    new_input.process_select(rime, session_id);
-                }
-                rime.delete_keys(session_id, suffix.len())
-            }
-            DiffResult::New => {
-                rime.clear_composition(session_id);
-                new_input.process_pinyin(rime, session_id);
-            }
-            _ => (),
-        }
-    }
-
-    /// diff current select with new input, and do rime thing
-    pub fn diff_select(&self, rime: &Rime, session_id: usize, new_input: &Self) {
-        match utils::diff(self.select(), new_input.select()) {
-            DiffResult::Add(suffix) => rime.process_str(session_id, suffix),
-            DiffResult::Delete(suffix) => rime.delete_keys(session_id, suffix.len()),
-            DiffResult::New => {
-                rime.delete_keys(session_id, self.select().len());
-                rime.process_str(session_id, new_input.select());
-            }
-            _ => (),
-        }
-    }
 }
 
 /// save input state
@@ -135,6 +102,8 @@ pub struct InputResult {
     pub session_id: usize,
     /// sometimes extra offset is caused by new input
     pub extra_offset: usize,
+    /// whether the rime session was rebuilt from scratch
+    pub rebuilt: bool,
 }
 
 impl InputState {
@@ -160,6 +129,7 @@ impl InputState {
         InputResult {
             session_id,
             extra_offset,
+            rebuilt: false,
         }
     }
 
@@ -171,35 +141,60 @@ impl InputState {
         new_input.process_select(rime, session_id);
 
         let raw_input = rime.get_raw_input(session_id);
-        Self::assemble_result(session_id, new_input.pinyin(), raw_input)
+        let mut res = Self::assemble_result(session_id, new_input.pinyin(), raw_input);
+        res.rebuilt = true;
+        res
     }
 
-    fn continue_input(&self, new_input: &Input, refresh: bool) -> InputResult {
+    /// Append suffixes when `new_input` only extends the stored input.
+    /// Returns (pinyin_suffix, select_suffix) on success.
+    fn appended_suffixes<'a>(&self, new_input: &'a Input) -> Option<(&'a str, &'a str)> {
+        let pinyin = new_input.pinyin().strip_prefix(self.input.pinyin())?;
+        let select = new_input.select().strip_prefix(self.input.select())?;
+        Some((pinyin, select))
+    }
+
+    fn continue_input(&self, new_input: &Input) -> Option<InputResult> {
+        let (pinyin_suffix, select_suffix) = self.appended_suffixes(new_input)?;
         let rime = Rime::global();
         let session_id = self.session_id;
         // 1. handle pinyin of new_input
-        self.input.diff_pinyin(rime, session_id, new_input, refresh);
+        if !pinyin_suffix.is_empty() {
+            rime.process_str(session_id, pinyin_suffix);
+        }
         // 2. get raw input before handling select or we may get empty string
         let raw_input = rime.get_raw_input(session_id);
         // 3. handle select of new_input
-        self.input.diff_select(rime, session_id, new_input);
-        Self::assemble_result(session_id, new_input.pinyin(), raw_input)
+        if !select_suffix.is_empty() {
+            rime.process_str(session_id, select_suffix);
+        }
+        Some(Self::assemble_result(
+            session_id,
+            new_input.pinyin(),
+            raw_input,
+        ))
     }
 
-    pub fn apply_input(&self, new_offset: usize, input: &Input, max_tokens: usize) -> InputResult {
+    pub fn apply_input(&self, new_offset: usize, input: &Input, _max_tokens: usize) -> InputResult {
         let rime = Rime::global();
         // 1. totally new typing (create new session)
         if !rime.find_session(self.session_id) {
             return Self::first_input(input);
         }
-        // 2. typing with new offset (destroy old session and create new one)
+        // 2. typing with new offset (destroy old session and create one)
         if self.offset != new_offset || !self.is_incomplete {
             rime.destroy_session(self.session_id);
             return Self::first_input(input);
         }
-        // 3. continue last typing, diff and process (with last session)
-        // if current pinyin len == max_tokens, force refreshing
-        let refresh: bool = max_tokens > 0 && max_tokens == input.pinyin().len();
-        self.continue_input(input, refresh)
+        // 3. append-only typing keeps the session (and its paging state)
+        if let Some(result) = self.continue_input(input) {
+            return result;
+        }
+        // 4. deletion, replacement or any other edit: rebuild from scratch.
+        //    Replaying BackSpace on the old session cannot undo rime-internal
+        //    state (paging, auto-commits), which left the session and the
+        //    buffer out of sync.
+        rime.destroy_session(self.session_id);
+        Self::first_input(input)
     }
 }

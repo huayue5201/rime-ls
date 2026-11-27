@@ -3,6 +3,7 @@ use regex::Regex;
 use ropey::Rope;
 use serde_json::Value;
 use std::borrow::Cow;
+use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use tower_lsp::jsonrpc::Result;
 use tower_lsp::lsp_types::*;
@@ -18,10 +19,16 @@ pub struct Backend {
     client: Client,
     documents: DashMap<String, Rope>,
     state: DashMap<String, Option<InputState>>,
+    /// pending page request from `rime-ls.page`:
+    /// uri -> (direction, requested_at)
+    pending_page: DashMap<String, (i32, Instant)>,
     config: RwLock<Config>,
     regex: RwLock<Regex>,
     encoding: RwLock<Encoding>,
 }
+
+/// how long a `rime-ls.page` request stays valid
+const PAGE_REQUEST_TTL: Duration = Duration::from_secs(3);
 
 impl Backend {
     pub fn new(client: Client) -> Backend {
@@ -29,6 +36,7 @@ impl Backend {
             client,
             documents: DashMap::new(),
             state: DashMap::new(),
+            pending_page: DashMap::new(),
             config: RwLock::new(Config::default()),
             regex: RwLock::new(NT_RE.clone()),
             encoding: RwLock::new(Encoding::default()),
@@ -164,10 +172,11 @@ impl Backend {
         let new_offset = curr_char - new_input.raw_text().len();
 
         // handle new input
-        let mut last_state = self.state.entry(uri.into()).or_default();
+        let mut last_state = self.state.entry(uri.as_str().to_string()).or_default();
         let InputResult {
             session_id,
             extra_offset,
+            rebuilt,
         } = match (*last_state).as_ref() {
             Some(state) => {
                 let max_tokens = self.config.read().await.max_tokens;
@@ -175,6 +184,18 @@ impl Backend {
             }
             None => InputState::first_input(&new_input),
         };
+
+        // apply a paging request coming from `rime-ls.page`.
+        // A rebuilt session is a different session, so the request is dropped.
+        if !rebuilt {
+            if let Some((_, (direction, requested_at))) =
+                self.pending_page.remove(uri.as_str())
+            {
+                if requested_at.elapsed() < PAGE_REQUEST_TTL {
+                    Rime::global().page(session_id, direction);
+                }
+            }
+        }
 
         // NOTE: prevent deleting puncts before real pinyin input
         //       to achieve this, puncts in rime schema should be committed directly
@@ -196,6 +217,7 @@ impl Backend {
             is_incomplete,
             submitted,
             candidates,
+            has_next_page,
         } = match rime.get_response_from_session(session_id) {
             Ok(r) => r,
             Err(e) => {
@@ -261,14 +283,19 @@ impl Backend {
         };
 
         // return completions
-        let is_incomplete = self.config.read().await.always_incomplete || is_incomplete;
+        // `is_incomplete` in the response tells the client to keep the menu
+        // open and re-request after the last page is shown. The state stored
+        // for the session deliberately keeps the original "composition alive"
+        // meaning so that paging back/forth does not rebuild the session.
+        let response_incomplete =
+            self.config.read().await.always_incomplete || is_incomplete || has_next_page;
         let item_iter = candidates
             .into_iter()
             .enumerate()
             .map(candidate_to_completion_item);
 
         Some(CompletionList {
-            is_incomplete,
+            is_incomplete: response_incomplete,
             items: item_iter.collect(),
         })
     }
@@ -296,12 +323,7 @@ impl LanguageServer for Backend {
             .log_message(MessageType::INFO, "Rime-ls Language Server initialized")
             .await;
         // set LSP triggers
-        let triggers = {
-            let mut triggers = self.config.read().await.paging_characters.clone(); // for paging
-            let user_triggers = &self.config.read().await.trigger_characters;
-            triggers.extend_from_slice(user_triggers);
-            triggers
-        };
+        let triggers = self.config.read().await.trigger_characters.clone();
         // negotiate position encoding
         let encoding_options = params
             .capabilities
@@ -337,6 +359,7 @@ impl LanguageServer for Backend {
                     commands: vec![
                         "rime-ls.toggle-rime".to_string(),
                         "rime-ls.sync-user-data".to_string(),
+                        "rime-ls.page".to_string(),
                     ],
                     work_done_progress_options: WorkDoneProgressOptions {
                         work_done_progress: Some(true),
@@ -414,6 +437,22 @@ impl LanguageServer for Backend {
 
     async fn execute_command(&self, params: ExecuteCommandParams) -> Result<Option<Value>> {
         let command: &str = params.command.as_ref();
+        // paging must not touch the document: remember the request and apply it
+        // to the current rime session on the next completion request.
+        if command == "rime-ls.page" {
+            let args = params.arguments;
+            let uri = args
+                .first()
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let direction = args.get(1).and_then(|v| v.as_i64()).unwrap_or(0);
+            if let Some(uri) = uri {
+                self.pending_page
+                    .insert(uri, (direction as i32, Instant::now()));
+                return Ok(Some(Value::from(true)));
+            }
+            return Ok(Some(Value::from(false)));
+        }
         let token = {
             match params.work_done_progress_params.work_done_token {
                 Some(token) => token,

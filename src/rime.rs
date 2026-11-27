@@ -1,4 +1,4 @@
-use crate::consts::{APP_NAME, KEY_BACKSPACE, KEY_ESCAPE, RAW_RE};
+use crate::consts::{APP_NAME, KEY_BACKSPACE, KEY_ESCAPE, KEY_PAGE_DOWN, KEY_PAGE_UP, RAW_RE};
 use librime_sys as librime;
 use once_cell::sync::OnceCell;
 use std::ffi::{c_char, CStr, CString, NulError};
@@ -75,6 +75,8 @@ pub struct RimeResponse {
     pub submitted: String,
     /// list of candidate provided by rime
     pub candidates: Vec<Candidate>,
+    /// if the menu has a next page
+    pub has_next_page: bool,
 }
 
 impl Rime {
@@ -237,12 +239,14 @@ impl Rime {
                 })
                 .unwrap_or_default()
         });
+        let has_next_page = context.menu.is_last_page == 0;
         // free context
         rime_call!(api->free_context, &mut context);
         candidates.map(|candidates| RimeResponse {
             is_incomplete,
             submitted,
             candidates,
+            has_next_page,
         })
     }
 
@@ -260,6 +264,22 @@ impl Rime {
     pub fn process_key(&self, session_id: usize, key: i32) {
         let api = Self::get_api();
         rime_call!(api->process_key, session_id, key, 0);
+    }
+
+    /// page the candidate menu without touching the composition text.
+    /// direction > 0: next page; direction < 0: previous page;
+    /// direction == 0: back to the first page.
+    pub fn page(&self, session_id: usize, direction: i32) {
+        match direction {
+            d if d > 0 => self.process_key(session_id, KEY_PAGE_DOWN),
+            d if d < 0 => self.process_key(session_id, KEY_PAGE_UP),
+            _ => {
+                // librime has no "page home" key: page up enough times.
+                for _ in 0..32 {
+                    self.process_key(session_id, KEY_PAGE_UP);
+                }
+            }
+        }
     }
 
     pub fn process_str(&self, session_id: usize, keys: &str) {

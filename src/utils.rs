@@ -62,26 +62,6 @@ pub fn offset_to_position(rope: &Rope, offset: usize, encoding: Encoding) -> Opt
         Some(Position::new(line as u32, col as u32))
     })
 }
-
-pub enum DiffResult<'a> {
-    Same,
-    Add(&'a str),
-    Delete(&'a str),
-    New,
-}
-
-pub fn diff<'s>(old_text: &'s str, new_text: &'s str) -> DiffResult<'s> {
-    if old_text == new_text {
-        DiffResult::Same
-    } else if let Some(suffix) = new_text.strip_prefix(old_text) {
-        DiffResult::Add(suffix)
-    } else if let Some(suffix) = old_text.strip_prefix(new_text) {
-        DiffResult::Delete(suffix)
-    } else {
-        DiffResult::New
-    }
-}
-
 /// int to sort_text string, with leading zero, e.g., 1 -> "z0001"
 #[inline]
 pub fn build_order_to_sort_text(max_candidates: usize) -> impl Fn(usize) -> String {
