@@ -187,14 +187,29 @@ impl InputState {
             return Self::first_input(input);
         }
         // 3. append-only typing keeps the session (and its paging state)
-        if let Some(result) = self.continue_input(input) {
-            return result;
+        if self.offset == new_offset && self.is_incomplete {
+            if let Some(result) = self.continue_input(input) {
+                return result;
+            }
         }
-        // 4. deletion, replacement or any other edit: rebuild from scratch.
-        //    Replaying BackSpace on the old session cannot undo rime-internal
-        //    state (paging, auto-commits), which left the session and the
-        //    buffer out of sync.
-        rime.destroy_session(self.session_id);
-        Self::first_input(input)
+        // 4. deletion, replacement, offset change or any other edit: replay the
+        //    whole pinyin on the existing session. `clear_composition` resets
+        //    the composition/paging state, while creating a new session would
+        //    cost ~30ms per keystroke (librime session setup) and make
+        //    backspace feel laggy.
+        self.rebuild_input(input)
+    }
+
+    /// Reset the composition of the current session and replay `new_input`.
+    fn rebuild_input(&self, new_input: &Input) -> InputResult {
+        let rime = Rime::global();
+        let session_id = self.session_id;
+        rime.clear_composition(session_id);
+        new_input.process_pinyin(rime, session_id);
+        new_input.process_select(rime, session_id);
+        let raw_input = rime.get_raw_input(session_id);
+        let mut res = Self::assemble_result(session_id, new_input.pinyin(), raw_input);
+        res.rebuilt = true;
+        res
     }
 }
